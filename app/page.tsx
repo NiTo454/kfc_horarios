@@ -332,7 +332,7 @@ function getInitials(name: string) {
 
 function getShiftLabel(shift: EmployeeShift | undefined) {
   if (!shift) return "Sin turno";
-  return shift.isDayOff ? shift.dayLabel ?? "Descanso" : formatShiftTime(shift);
+  return shift.isDayOff ? shift.dayLabel ?? "Descanso" : formatShiftRangeOnly(shift);
 }
 
 function MobileEmployeeScheduleCard({
@@ -383,7 +383,7 @@ function MobileEmployeeScheduleCard({
                   {shift?.isDayOff
                     ? shift.dayLabel ?? "Descanso"
                     : shift
-                      ? formatShiftTime(shift)
+                      ? formatShiftRangeOnly(shift)
                       : "No hay turno programado"}
                 </small>
               </span>
@@ -843,18 +843,42 @@ export default function Home() {
     const userId = sessionUserId;
     const client = supabase;
     let active = true;
-    async function loadScheduleData() {
-      const cacheKey = getOfflineScheduleKey(userId);
-      const cachedSchedule = readOfflineCache<unknown>(cacheKey);
-      const hasCachedSchedule = isOfflineScheduleSnapshot(cachedSchedule);
-      if (hasCachedSchedule) {
-        setSchedule(cachedSchedule.schedule);
-        setEmployees(cachedSchedule.employees);
+    const cacheKey = getOfflineScheduleKey(userId);
+    const cachedValue = readOfflineCache<unknown>(cacheKey);
+    const cachedSnapshot = isOfflineScheduleSnapshot(cachedValue) ? cachedValue : null;
+
+    function restoreCachedSchedule(selectCachedSchedule: boolean) {
+      if (!cachedSnapshot) return;
+      setTodayIso(getLocalTodayIso());
+      setSchedulesList(cachedSnapshot.schedule ? [cachedSnapshot.schedule] : []);
+      setEmployeesBase(
+        cachedSnapshot.employees.map((person) => ({
+          id: person.id,
+          name: person.name,
+          role: person.role,
+          initials: person.initials,
+        })),
+      );
+      setShiftsByEmployee(
+        cachedSnapshot.employees.reduce<Record<string, Record<string, EmployeeShift>>>((result, person) => {
+          result[person.id] = person.shifts;
+          return result;
+        }, {}),
+      );
+      if (selectCachedSchedule) {
+        setSelectedScheduleId(cachedSnapshot.schedule?.id ?? null);
+        setWeekRangeFilter("all");
+        setSelectedBranch("all");
       }
-      setScheduleLoading(!hasCachedSchedule);
+    }
+
+    async function loadScheduleDirectory() {
+      if (!isOnline && cachedSnapshot) restoreCachedSchedule(true);
+      setSchedulesLoading(isOnline);
       setScheduleError("");
       if (!isOnline) {
-        setScheduleLoading(false);
+        if (!cachedSnapshot) setScheduleError("No hay conexión y no hay horarios guardados en este dispositivo.");
+        setSchedulesLoading(false);
         return;
       }
       try {
@@ -873,34 +897,21 @@ export default function Home() {
         const availableSchedules = (schedulesResult.data as Schedule[] | null) ?? [];
         const employeeRows = employeeResult.data ?? [];
 
-        if (!active) return;
         setOnlineStatus(true);
-        const shiftsByEmployee = new Map<string, Record<string, EmployeeShift>>();
-        for (const shift of shiftRows) {
-          const shifts = shiftsByEmployee.get(shift.employee_id) ?? {};
-          shifts[shift.work_date] = {
-            startTime: shift.start_time,
-            endTime: shift.end_time,
-            isDayOff: shift.is_day_off,
-            dayLabel: shift.day_label,
-          };
-          shiftsByEmployee.set(shift.employee_id, shifts);
-        }
-
-        const nextEmployees = employeeRows.map((person) => ({
-            id: person.id,
-            name: person.full_name,
-            role: person.role || "Personal",
-            initials: getInitials(person.full_name),
-            shifts: shiftsByEmployee.get(person.id) ?? {},
-          }));
-        setSchedule(latestSchedule);
-        setEmployees(nextEmployees);
-        writeOfflineCache(cacheKey, { version: 1, schedule: latestSchedule, employees: nextEmployees });
+        setTodayIso(getLocalTodayIso());
+        setSchedulesList(availableSchedules);
+        setEmployeesBase(employeeRows.map((person) => ({
+          id: person.id,
+          name: person.full_name,
+          role: person.role || "Personal",
+          initials: getInitials(person.full_name),
+        })));
+        if (availableSchedules.length === 0) setShiftsByEmployee({});
       } catch (error: unknown) {
         if (!active) return;
         if (error instanceof TypeError) setOnlineStatus(false);
-        if (isOnline || !hasCachedSchedule) {
+        if (cachedSnapshot) restoreCachedSchedule(true);
+        if (isOnline || !cachedSnapshot) {
           setScheduleError(error instanceof Error ? error.message : "No se pudieron cargar los horarios desde Supabase.");
         }
       } finally {
@@ -917,14 +928,26 @@ export default function Home() {
   // Cargar turnos correspondientes a la semana seleccionada
   const activeScheduleId = schedule?.id ?? null;
   useEffect(() => {
-    if (!supabase || !sessionUserId || !accessContext?.permissions.view_team_schedules || !activeScheduleId) {
+    if (
+      !supabase ||
+      !sessionUserId ||
+      !accessContext?.permissions.view_team_schedules ||
+      !activeScheduleId ||
+      !schedule
+    ) {
       return;
     }
 
+    const userId = sessionUserId;
     const client = supabase;
     const scheduleIdToLoad = activeScheduleId;
+    const selectedSchedule = schedule;
     let active = true;
     async function loadShiftsForSelectedWeek() {
+      if (!isOnline) {
+        setShiftsLoading(false);
+        return;
+      }
       setShiftsLoading(true);
       setScheduleError("");
       try {
@@ -948,8 +971,18 @@ export default function Home() {
           nextShifts[shift.employee_id] = employeeShifts;
         }
         setShiftsByEmployee(nextShifts);
+        setOnlineStatus(true);
+        writeOfflineCache(getOfflineScheduleKey(userId), {
+          version: 1,
+          schedule: selectedSchedule,
+          employees: employeesBase.map((person) => ({
+            ...person,
+            shifts: nextShifts[person.id] ?? {},
+          })),
+        });
       } catch (error: unknown) {
         if (!active) return;
+        if (error instanceof TypeError) setOnlineStatus(false);
         setScheduleError(error instanceof Error ? error.message : "No se pudieron cargar los turnos de la semana seleccionada.");
       } finally {
         if (active) setShiftsLoading(false);
@@ -960,7 +993,16 @@ export default function Home() {
     return () => {
       active = false;
     };
-  }, [accessContext?.permissions.view_team_schedules, activeScheduleId, scheduleRefresh, sessionUserId, supabase]);
+  }, [
+    accessContext?.permissions.view_team_schedules,
+    activeScheduleId,
+    employeesBase,
+    isOnline,
+    schedule,
+    scheduleRefresh,
+    sessionUserId,
+    supabase,
+  ]);
 
   useEffect(() => {
     if (
@@ -1440,7 +1482,20 @@ export default function Home() {
           {visibleDays.map((day) => {
             const shift = person.shifts[day.key];
             const isDayOff = shift?.isDayOff ?? false;
-            const label = getShiftLabel(shift);
+            const labelSource = isDayOff ? shift?.dayLabel ?? "LIB" : shift?.dayLabel;
+            const labelSummary = labelSource ? formatDayLabelSummary(labelSource) : "";
+            const tooltip = labelSource ? getDayLabelTooltip(labelSource) : undefined;
+            const titleText = !shift
+              ? "Sin turno asignado"
+              : isDayOff
+                ? labelSummary || "Descanso"
+                : labelSummary || "Turno asignado";
+            const subText = !shift
+              ? "Sin turno"
+              : isDayOff
+                ? "Evento / ausencia del día"
+                : formatShiftRangeOnly(shift);
+            const statusText = !shift ? "Pendiente" : isDayOff ? labelSummary || "Descanso" : labelSummary || "Turno";
             return (
               <article className={`agenda-day ${isDayOff ? "agenda-day-off" : ""}`} key={`${person.id}-agenda-${day.key}`}>
                 <div className="agenda-date">
