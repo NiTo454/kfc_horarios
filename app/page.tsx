@@ -1,6 +1,7 @@
 "use client";
 
 import { ChangeEvent, FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import Image from "next/image";
 import { Lottie } from "lottie-react";
 import Link from "next/link";
 import type { Session } from "@supabase/supabase-js";
@@ -15,7 +16,10 @@ import {
   type UnclaimedEmployee,
 } from "@/components/AccessPanels";
 import { CouponsPanel, type CouponRecord } from "@/components/CouponsPanel";
+import { LoadingSpinner } from "@/components/LoadingSpinner";
 import { ROLE_LABELS } from "@/lib/rbac";
+import { readOfflineCache, removeOfflineCache, writeOfflineCache } from "@/lib/offline-cache";
+import { setOnlineStatus, useOnlineStatus } from "@/lib/use-online-status";
 import scheduleAnimation from "@/lib/schedule-animation.json";
 import { MAX_SCHEDULE_PDF_BYTES } from "@/lib/schedule-constants";
 import type { ParsedSchedule } from "@/lib/schedule-parser";
@@ -72,6 +76,77 @@ type ScheduleRequestResponse = {
   cleanupWarning?: string;
 };
 type AppSection = "schedules" | "coupons" | "admin" | "permissions";
+type OfflineScheduleSnapshot = {
+  version: 1;
+  schedule: Schedule | null;
+  employees: Employee[];
+};
+
+function getOfflineAccessKey(userId: string) {
+  return `turno.offline.access.${userId}`;
+}
+
+function getOfflineScheduleKey(userId: string) {
+  return `turno.offline.schedule.${userId}`;
+}
+
+function isOfflineScheduleSnapshot(value: unknown): value is OfflineScheduleSnapshot {
+  if (!value || typeof value !== "object") return false;
+  const snapshot = value as Partial<OfflineScheduleSnapshot>;
+  return (
+    snapshot.version === 1 &&
+    (snapshot.schedule === null ||
+      (typeof snapshot.schedule === "object" &&
+        typeof snapshot.schedule.id === "string" &&
+        typeof snapshot.schedule.branch_name === "string" &&
+        typeof snapshot.schedule.week_start_date === "string" &&
+        typeof snapshot.schedule.week_end_date === "string" &&
+        typeof snapshot.schedule.original_filename === "string" &&
+        typeof snapshot.schedule.created_at === "string")) &&
+    Array.isArray(snapshot.employees) &&
+    snapshot.employees.every(
+      (person) =>
+        person &&
+        typeof person.id === "string" &&
+        typeof person.name === "string" &&
+        typeof person.role === "string" &&
+        typeof person.initials === "string" &&
+        person.shifts &&
+        typeof person.shifts === "object" &&
+        !Array.isArray(person.shifts) &&
+        Object.values(person.shifts).every(
+          (shift) =>
+            shift &&
+            typeof shift.isDayOff === "boolean" &&
+            (shift.startTime === null || typeof shift.startTime === "string") &&
+            (shift.endTime === null || typeof shift.endTime === "string") &&
+            (shift.dayLabel === null || typeof shift.dayLabel === "string"),
+        ),
+    )
+  );
+}
+
+function isOfflineAccessContext(value: unknown, userId: string): value is AccessContextData {
+  if (!value || typeof value !== "object") return false;
+  const context = value as Partial<AccessContextData>;
+  const validRoles = ["admin", "manager", "employee", "unlinked"];
+  return (
+    context.user?.id === userId &&
+    (context.user.email === null || typeof context.user.email === "string") &&
+    (context.user.fullName === null || typeof context.user.fullName === "string") &&
+    typeof context.user.emailConfirmed === "boolean" &&
+    typeof context.isBootstrapAdmin === "boolean" &&
+    typeof context.schemaReady === "boolean" &&
+    validRoles.includes(context.effectiveRole ?? "") &&
+    ["admin", "manager", "employee"].includes(context.appRole ?? "") &&
+    Boolean(context.permissions) &&
+    Object.values(context.permissions ?? {}).every((permission) => typeof permission === "boolean") &&
+    (context.linkedEmployee === null ||
+      (Boolean(context.linkedEmployee) &&
+        typeof context.linkedEmployee?.id === "string" &&
+        typeof context.linkedEmployee.fullName === "string"))
+  );
+}
 
 function Icon({ name, size = 18 }: { name: IconName; size?: number }) {
   const paths: Record<IconName, React.ReactNode> = {
@@ -111,6 +186,21 @@ function Icon({ name, size = 18 }: { name: IconName; size?: number }) {
     >
       {paths[name]}
     </svg>
+  );
+}
+
+function BrandMark() {
+  return (
+    <span className="brand-mark">
+      <Image
+        className="brand-mark-image"
+        src="/icons/kfc-chicken-192.png"
+        alt=""
+        width={48}
+        height={48}
+        unoptimized
+      />
+    </span>
   );
 }
 
@@ -180,6 +270,71 @@ function getInitials(name: string) {
   return name.trim().split(/\s+/).slice(0, 2).map((part) => part[0]?.toLocaleUpperCase("es") ?? "").join("");
 }
 
+function getShiftLabel(shift: EmployeeShift | undefined) {
+  if (!shift) return "Sin turno";
+  return shift.isDayOff ? shift.dayLabel ?? "Descanso" : formatShiftTime(shift);
+}
+
+function MobileEmployeeScheduleCard({
+  person,
+  days,
+  wholeWeek,
+}: {
+  person: Employee;
+  days: ScheduleDay[];
+  wholeWeek: boolean;
+}) {
+  const workingDays = days.filter((day) => {
+    const shift = person.shifts[day.key];
+    return shift && !shift.isDayOff;
+  }).length;
+  const singleDayShift = days.length === 1 ? person.shifts[days[0].key] : undefined;
+  const summary = wholeWeek
+    ? `${workingDays} ${workingDays === 1 ? "turno" : "turnos"}`
+    : singleDayShift?.isDayOff
+      ? "Descanso"
+      : singleDayShift
+        ? `${singleDayShift.startTime?.slice(0, 5) ?? "—"} – ${singleDayShift.endTime?.slice(0, 5) ?? "—"}`
+        : "Sin turno";
+
+  return (
+    <details className="mobile-employee-card" open={wholeWeek}>
+      <summary className="mobile-employee-summary-row">
+        <span className="person-avatar">{person.initials}</span>
+        <span className="mobile-employee-name">
+          <strong>{person.name}</strong>
+          <small>{getEmployeeRoleLabel(person.role)}</small>
+        </span>
+        <span className="mobile-employee-shift-count">{summary}</span>
+        <span className="mobile-employee-chevron"><Icon name="chevron" size={17} /></span>
+      </summary>
+      <div className="mobile-employee-days">
+        {days.map((day) => {
+          const shift = person.shifts[day.key];
+          return (
+            <div className="mobile-shift-row" key={`${person.id}-${day.key}`}>
+              <span className={`mobile-shift-date ${shift?.isDayOff ? "is-day-off" : ""}`}>
+                <span>{day.weekday}</span>
+                <strong>{day.dayNumber}</strong>
+              </span>
+              <span className="mobile-shift-copy">
+                <strong>{shift?.isDayOff ? "Día de descanso" : shift ? "Turno asignado" : "Sin turno"}</strong>
+                <small>
+                  {shift?.isDayOff
+                    ? shift.dayLabel ?? "Descanso"
+                    : shift
+                      ? formatShiftTime(shift)
+                      : "No hay turno programado"}
+                </small>
+              </span>
+            </div>
+          );
+        })}
+      </div>
+    </details>
+  );
+}
+
 type AuthMode = "sign-in" | "sign-up";
 
 type AuthCredentials = {
@@ -209,6 +364,7 @@ function AuthScreen({
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
+  const online = useOnlineStatus();
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -219,7 +375,7 @@ function AuthScreen({
     <main className="auth-page">
       <section className="auth-showcase">
         <Link className="auth-brand" href="/" aria-label="Turno, inicio">
-          <span className="brand-mark">T</span>
+          <BrandMark />
           <span>
             <strong>turno</strong>
             <small>HORARIOS DE EQUIPO</small>
@@ -258,7 +414,7 @@ function AuthScreen({
       <section className="auth-panel">
         <div className="auth-card">
           <span className="auth-mobile-brand">
-            <span className="brand-mark">T</span>
+            <BrandMark />
             <strong>turno</strong>
           </span>
           <div className="auth-card-heading">
@@ -304,12 +460,13 @@ function AuthScreen({
             </label>
             {error && <p className="auth-feedback auth-feedback-error" role="alert">{error}</p>}
             {notice && <p className="auth-feedback auth-feedback-success" role="status">{notice}</p>}
+            {!online && <p className="auth-feedback auth-feedback-error" role="status">No hay conexión. Para iniciar sesión, vuelve a conectarte a internet.</p>}
             {!configured && <p className="auth-feedback auth-feedback-error" role="alert">Falta configurar Supabase en el archivo .env de la raíz del proyecto.</p>}
             {loading && <p className="auth-loading-note" role="status"><span className="auth-loading-dot" /> Revisando tu sesión…</p>}
             <button type="submit" className="auth-submit" disabled={!configured || loading || busy}>
               {busy ? (
                 <>
-                  <span className="button-spinner" /> Procesando…
+                  <LoadingSpinner light /> Procesando…
                 </>
               ) : mode === "sign-up" ? (
                 "Crear cuenta"
@@ -356,6 +513,7 @@ export default function Home() {
   const [activeSection, setActiveSection] = useState<AppSection>("schedules");
   const [menuOpen, setMenuOpen] = useState(false);
 
+  const authUserIdRef = useRef<string | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const [showUploader, setShowUploader] = useState(false);
   const [selectedPdf, setSelectedPdf] = useState<File | null>(null);
@@ -387,6 +545,7 @@ export default function Home() {
   const [adminError, setAdminError] = useState("");
   const [adminNotice, setAdminNotice] = useState("");
   const [adminRefresh, setAdminRefresh] = useState(0);
+  const isOnline = useOnlineStatus();
 
   const days = useMemo(() => getScheduleDays(schedule), [schedule]);
   const sessionUserId = session?.user.id;
@@ -419,6 +578,13 @@ export default function Home() {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((_event, nextSession) => {
       if (!active) return;
+      const nextUserId = nextSession?.user.id ?? null;
+      const previousUserId = authUserIdRef.current;
+      if (previousUserId && previousUserId !== nextUserId) {
+        removeOfflineCache(getOfflineAccessKey(previousUserId));
+        removeOfflineCache(getOfflineScheduleKey(previousUserId));
+      }
+      authUserIdRef.current = nextUserId;
       setSession(nextSession);
       setAuthLoading(false);
       if (nextSession) {
@@ -444,6 +610,7 @@ export default function Home() {
       .then(({ data, error }) => {
         if (!active) return;
         if (error) setAuthError(error.message);
+        authUserIdRef.current = data.session?.user.id ?? null;
         setSession(data.session);
         setAuthLoading(false);
       })
@@ -477,10 +644,20 @@ export default function Home() {
   useEffect(() => {
     if (!sessionUserId || !sessionAccessToken) return;
 
+    const userId = sessionUserId;
     let active = true;
+    const cachedAccess = readOfflineCache<unknown>(getOfflineAccessKey(userId));
+    const cachedAccessIsValid = isOfflineAccessContext(cachedAccess, userId);
+
     async function loadAccessContext() {
       setAccessLoading(true);
       setAccessError("");
+      if (cachedAccessIsValid && cachedAccess) setAccessContext(cachedAccess);
+      if (!isOnline) {
+        if (!cachedAccessIsValid) setAccessError("Conéctate a internet para verificar tu perfil de acceso.");
+        setAccessLoading(false);
+        return;
+      }
       try {
         const response = await fetch("/api/auth/me", {
           headers: { Authorization: `Bearer ${sessionAccessToken}` },
@@ -491,10 +668,22 @@ export default function Home() {
           throw new Error(data.error ?? "No se pudo verificar tu perfil de acceso.");
         }
         if (!active) return;
+        setOnlineStatus(true);
         setAccessContext(data);
+        writeOfflineCache(getOfflineAccessKey(userId), data);
       } catch (error: unknown) {
         if (!active) return;
-        setAccessError(error instanceof Error ? error.message : "No se pudo consultar el rol de tu cuenta.");
+        if (error instanceof TypeError) setOnlineStatus(false);
+        if (cachedAccessIsValid) {
+          setAccessContext(cachedAccess);
+          setAccessError(
+            error instanceof Error
+              ? `No se pudo actualizar tu perfil. Se conserva la última versión guardada. (${error.message})`
+              : "No se pudo actualizar tu perfil. Se conserva la última versión guardada.",
+          );
+        } else {
+          setAccessError(error instanceof Error ? error.message : "No se pudo consultar el rol de tu cuenta.");
+        }
       } finally {
         if (active) setAccessLoading(false);
       }
@@ -504,19 +693,29 @@ export default function Home() {
     return () => {
       active = false;
     };
-  }, [accessRefresh, sessionAccessToken, sessionUserId]);
+  }, [accessRefresh, isOnline, sessionAccessToken, sessionUserId]);
 
   // Cargar horarios solo si los permisos lo permiten
   useEffect(() => {
     if (!supabase || !sessionUserId || !accessContext?.permissions.view_team_schedules) return;
 
+    const userId = sessionUserId;
     const client = supabase;
     let active = true;
     async function loadScheduleData() {
-      setScheduleLoading(true);
+      const cacheKey = getOfflineScheduleKey(userId);
+      const cachedSchedule = readOfflineCache<unknown>(cacheKey);
+      const hasCachedSchedule = isOfflineScheduleSnapshot(cachedSchedule);
+      if (hasCachedSchedule) {
+        setSchedule(cachedSchedule.schedule);
+        setEmployees(cachedSchedule.employees);
+      }
+      setScheduleLoading(!hasCachedSchedule);
       setScheduleError("");
-      setSchedule(null);
-      setEmployees([]);
+      if (!isOnline) {
+        setScheduleLoading(false);
+        return;
+      }
       try {
         const [scheduleResult, employeeResult] = await Promise.all([
           client
@@ -546,6 +745,7 @@ export default function Home() {
         }
 
         if (!active) return;
+        setOnlineStatus(true);
         const shiftsByEmployee = new Map<string, Record<string, EmployeeShift>>();
         for (const shift of shiftRows) {
           const shifts = shiftsByEmployee.get(shift.employee_id) ?? {};
@@ -558,19 +758,22 @@ export default function Home() {
           shiftsByEmployee.set(shift.employee_id, shifts);
         }
 
-        setSchedule(latestSchedule);
-        setEmployees(
-          employeeRows.map((person) => ({
+        const nextEmployees = employeeRows.map((person) => ({
             id: person.id,
             name: person.full_name,
             role: person.role || "Personal",
             initials: getInitials(person.full_name),
             shifts: shiftsByEmployee.get(person.id) ?? {},
-          })),
-        );
+          }));
+        setSchedule(latestSchedule);
+        setEmployees(nextEmployees);
+        writeOfflineCache(cacheKey, { version: 1, schedule: latestSchedule, employees: nextEmployees });
       } catch (error: unknown) {
         if (!active) return;
-        setScheduleError(error instanceof Error ? error.message : "No se pudieron cargar los horarios desde Supabase.");
+        if (error instanceof TypeError) setOnlineStatus(false);
+        if (isOnline || !hasCachedSchedule) {
+          setScheduleError(error instanceof Error ? error.message : "No se pudieron cargar los horarios desde Supabase.");
+        }
       } finally {
         if (active) setScheduleLoading(false);
       }
@@ -580,7 +783,7 @@ export default function Home() {
     return () => {
       active = false;
     };
-  }, [accessContext?.permissions.view_team_schedules, scheduleRefresh, sessionUserId, supabase]);
+  }, [accessContext?.permissions.view_team_schedules, isOnline, scheduleRefresh, sessionUserId, supabase]);
 
   useEffect(() => {
     if (
@@ -611,6 +814,7 @@ export default function Home() {
         setCoupons(result.coupons ?? []);
       } catch (error: unknown) {
         if (!active) return;
+        if (error instanceof TypeError) setOnlineStatus(false);
         setCouponsError(error instanceof Error ? error.message : "No se pudieron cargar tus cupones.");
       } finally {
         if (active) setCouponsLoading(false);
@@ -691,6 +895,7 @@ export default function Home() {
         setAdminEmployees(data.employees ?? []);
       } catch (error: unknown) {
         if (!active) return;
+        if (error instanceof TypeError) setOnlineStatus(false);
         setAdminError(error instanceof Error ? error.message : "No se pudo cargar la administración de usuarios.");
       } finally {
         if (active) setAdminLoading(false);
@@ -744,6 +949,10 @@ export default function Home() {
   }, [searchedEmployees]);
 
   async function handleClaimEmployee(employeeId: string) {
+    if (!isOnline) {
+      setClaimError("Conéctate a internet para vincular tu perfil.");
+      return;
+    }
     if (!supabase) return;
     setClaimBusy(true);
     setClaimError("");
@@ -762,6 +971,10 @@ export default function Home() {
   }
 
   async function handleAdminAction(payload: Record<string, unknown>) {
+    if (!isOnline) {
+      setAdminError("Conéctate a internet para guardar cambios de administración.");
+      return;
+    }
     if (!sessionAccessToken) return;
     setAdminError("");
     setAdminNotice("");
@@ -779,16 +992,19 @@ export default function Home() {
         throw new Error(data.error ?? "No se pudo completar la acción administrativa.");
       }
 
+      setOnlineStatus(true);
       setAdminNotice("Cambio guardado en Supabase.");
       setAdminRefresh((current) => current + 1);
       setAccessRefresh((current) => current + 1);
       setScheduleRefresh((current) => current + 1);
     } catch (error: unknown) {
+      if (error instanceof TypeError) setOnlineStatus(false);
       setAdminError(error instanceof Error ? error.message : "No se pudo guardar el cambio.");
     }
   }
 
   async function handleCouponSave(formData: FormData, couponId?: string) {
+    if (!isOnline) throw new Error("Conéctate a internet para guardar cupones.");
     if (!supabase) throw new Error("Supabase no está configurado.");
     setCouponBusy(true);
     setCouponActionError("");
@@ -805,9 +1021,11 @@ export default function Home() {
       });
       const result = (await response.json()) as { error?: string; cleanupWarning?: string };
       if (!response.ok) throw new Error(result.error ?? "No se pudo guardar el cupón.");
+      setOnlineStatus(true);
       setCouponNotice(couponId ? "Cupón actualizado correctamente." : "Cupón creado correctamente.");
       setCouponRefresh((current) => current + 1);
     } catch (error: unknown) {
+      if (error instanceof TypeError) setOnlineStatus(false);
       const message = error instanceof Error ? error.message : "No se pudo guardar el cupón.";
       setCouponActionError(message);
       throw new Error(message);
@@ -817,6 +1035,10 @@ export default function Home() {
   }
 
   async function handleCouponDelete(couponId: string) {
+    if (!isOnline) {
+      setCouponActionError("Conéctate a internet para eliminar cupones.");
+      return;
+    }
     if (!supabase) return;
     setCouponBusy(true);
     setCouponActionError("");
@@ -831,9 +1053,11 @@ export default function Home() {
       });
       const result = (await response.json()) as { error?: string; cleanupWarning?: string };
       if (!response.ok) throw new Error(result.error ?? "No se pudo eliminar el cupón.");
+      setOnlineStatus(true);
       setCouponNotice(result.cleanupWarning ?? "Cupón eliminado correctamente.");
       setCouponRefresh((current) => current + 1);
     } catch (error: unknown) {
+      if (error instanceof TypeError) setOnlineStatus(false);
       setCouponActionError(error instanceof Error ? error.message : "No se pudo eliminar el cupón.");
     } finally {
       setCouponBusy(false);
@@ -881,6 +1105,7 @@ export default function Home() {
         setSession(data.session);
       }
     } catch (error: unknown) {
+      if (error instanceof TypeError) setOnlineStatus(false);
       setAuthError(error instanceof Error ? error.message : "No fue posible conectar con Supabase. Intenta de nuevo.");
     } finally {
       setAuthBusy(false);
@@ -894,6 +1119,10 @@ export default function Home() {
       if (error) {
         setAuthError(error.message);
         return;
+      }
+      if (sessionUserId) {
+        removeOfflineCache(getOfflineAccessKey(sessionUserId));
+        removeOfflineCache(getOfflineScheduleKey(sessionUserId));
       }
       setSession(null);
       setAccessContext(null);
@@ -953,6 +1182,10 @@ export default function Home() {
   }
 
   async function handlePreviewSchedule() {
+    if (!isOnline) {
+      setUploadMessage("Conéctate a internet para analizar el PDF.");
+      return;
+    }
     if (!selectedPdf) {
       setUploadMessage("Selecciona el PDF semanal primero.");
       return;
@@ -962,8 +1195,10 @@ export default function Home() {
     try {
       const { response, result } = await sendScheduleFile("/api/schedules/preview");
       if (!response.ok || !result.preview) throw new Error(result.error ?? "No se pudo analizar el PDF.");
+      setOnlineStatus(true);
       setUploadPreview(result.preview);
     } catch (error: unknown) {
+      if (error instanceof TypeError) setOnlineStatus(false);
       setUploadMessage(error instanceof Error ? error.message : "No se pudo preparar la vista previa.");
     } finally {
       setUploading(false);
@@ -971,6 +1206,10 @@ export default function Home() {
   }
 
   async function handlePublishSchedule() {
+    if (!isOnline) {
+      setUploadMessage("Conéctate a internet para publicar el horario.");
+      return;
+    }
     if (!selectedPdf || !uploadPreview) return;
     setUploading(true);
     setUploadMessage("");
@@ -986,6 +1225,7 @@ export default function Home() {
         throw new Error(result.error ?? "No se pudo publicar el horario.");
       }
 
+      setOnlineStatus(true);
       setUploadNotice(
         `Horario publicado: ${result.employeeCount ?? 0} personas, ${formatDateRange(result.weekStartDate ?? "", result.weekEndDate ?? "")}.`,
       );
@@ -994,6 +1234,7 @@ export default function Home() {
       setAdminRefresh((current) => current + 1);
       closeUploader();
     } catch (error: unknown) {
+      if (error instanceof TypeError) setOnlineStatus(false);
       setUploadMessage(error instanceof Error ? error.message : "No se pudo publicar el horario.");
     } finally {
       setUploading(false);
@@ -1008,7 +1249,7 @@ export default function Home() {
           {visibleDays.map((day) => {
             const shift = person.shifts[day.key];
             const isDayOff = shift?.isDayOff ?? false;
-            const label = !shift ? "Sin turno" : isDayOff ? shift.dayLabel ?? "Descanso" : formatShiftTime(shift);
+            const label = getShiftLabel(shift);
             return (
               <article className={`agenda-day ${isDayOff ? "agenda-day-off" : ""}`} key={`${person.id}-agenda-${day.key}`}>
                 <div className="agenda-date">
@@ -1067,7 +1308,7 @@ export default function Home() {
         <div className="directory-layout">
           <div className="directory-list">
             {scheduleLoading ? (
-              <p className="no-schedule-message" role="status">Cargando el directorio y los horarios…</p>
+            <p className="no-schedule-message loading-message" role="status"><LoadingSpinner /> Cargando el directorio y los horarios…</p>
             ) : !schedule ? (
               <p className="no-schedule-message">Todavía no hay una semana publicada para consultar horarios.</p>
             ) : employeeGroups.length ? (
@@ -1188,63 +1429,29 @@ export default function Home() {
         </div>
 
         {scheduleLoading ? (
-          <p className="no-schedule-message" role="status">Cargando horarios…</p>
+          <p className="no-schedule-message loading-message" role="status"><LoadingSpinner /> Cargando horarios…</p>
         ) : !schedule ? (
           <p className="no-schedule-message">Todavía no hay una semana publicada.</p>
         ) : (
-          <div className="mobile-weekly-scroll" tabIndex={0} aria-label="Tabla semanal, desplaza horizontalmente para ver todos los días">
-            <table className="mobile-weekly-table">
-              <thead>
-                <tr>
-                  <th>PERSONA</th>
-                  {visibleDays.map((day) => (
-                    <th key={day.key}>
-                      {day.weekday}
-                      <span>{day.dayNumber}</span>
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {filteredEmployees.map((person) => (
-                  <tr key={person.id}>
-                    <th scope="row">
-                      <span className="mobile-weekly-person">
-                        <span className="person-avatar">{person.initials}</span>
-                        <span>
-                          <strong>{person.name}</strong>
-                          <small>{getEmployeeRoleLabel(person.role)}</small>
-                        </span>
-                      </span>
-                    </th>
-                    {visibleDays.map((day) => {
-                      const shift = person.shifts[day.key];
-                      const label = !shift
-                        ? "Sin turno"
-                        : shift.isDayOff
-                          ? shift.dayLabel ?? "Descanso"
-                          : formatShiftTime(shift);
-                      return (
-                        <td key={`${person.id}-${day.key}`}>
-                          <span className={`shift-pill ${shift?.isDayOff ? "day-off" : ""}`}>{label}</span>
-                        </td>
-                      );
-                    })}
-                  </tr>
-                ))}
-                {filteredEmployees.length === 0 && (
-                  <tr>
-                    <td className="mobile-weekly-empty" colSpan={visibleDays.length + 1}>
-                      {query ? `No encontramos personas con “${query}”.` : "No hay turnos para este día."}
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
+          <div className="mobile-weekly-list" aria-label="Horarios del personal">
+            {filteredEmployees.length > 0 ? (
+              filteredEmployees.map((person) => (
+                <MobileEmployeeScheduleCard
+                  key={person.id}
+                  person={person}
+                  days={visibleDays}
+                  wholeWeek={selectedDayKey === "all"}
+                />
+              ))
+            ) : (
+              <p className="mobile-weekly-empty">
+                {query ? `No encontramos personas con “${query}”.` : "No hay turnos para este día."}
+              </p>
+            )}
           </div>
         )}
 
-        <p className="mobile-weekly-help">Desliza hacia los lados para consultar todos los días.</p>
+        <p className="mobile-weekly-help">Los turnos de la semana aparecen debajo de cada persona. Usa el filtro para consultar un día o toca un nombre para contraerlo.</p>
       </section>
     );
   }
@@ -1323,7 +1530,7 @@ export default function Home() {
           setActiveSection("schedules");
           setMenuOpen(false);
         }}>
-          <span className="brand-mark">T</span>
+          <BrandMark />
           <span className="brand-copy">
             <strong>turno</strong>
             <small>CONTROL DE HORARIOS</small>
@@ -1438,6 +1645,29 @@ export default function Home() {
           </div>
         </header>
 
+        {!isOnline && (
+          <div className="offline-banner" role="status">
+            <strong>Estás sin conexión.</strong>{" "}
+            {schedule
+              ? "Puedes consultar el último horario guardado en este dispositivo."
+              : "Este dispositivo aún no tiene un horario guardado para consultar."}{" "}
+            Los cambios y la administración requieren internet.
+            <button
+              type="button"
+              className="offline-retry"
+              onClick={() => {
+                setOnlineStatus(true);
+                setAccessRefresh((current) => current + 1);
+                setScheduleRefresh((current) => current + 1);
+                setCouponRefresh((current) => current + 1);
+                setAdminRefresh((current) => current + 1);
+              }}
+            >
+              Intentar conexión
+            </button>
+          </div>
+        )}
+
         <div className="content desktop-content">
           {authError && <p className="auth-feedback auth-feedback-error" role="alert">{authError}</p>}
           {accessError && <p className="auth-feedback auth-feedback-error" role="alert">{accessError}</p>}
@@ -1458,7 +1688,14 @@ export default function Home() {
                 </div>
               </div>
               {!accessLoading && (
-                <button type="button" className="primary-button" onClick={() => setAccessRefresh((current) => current + 1)}>
+                <button
+                  type="button"
+                  className="primary-button"
+                  onClick={() => {
+                    setOnlineStatus(true);
+                    setAccessRefresh((current) => current + 1);
+                  }}
+                >
                   Reintentar
                 </button>
               )}
@@ -1591,7 +1828,7 @@ export default function Home() {
                         </div>
                         <div className="desktop-personal-agenda">
                           {scheduleLoading ? (
-                            <p className="no-schedule-message">Cargando horario…</p>
+                            <p className="no-schedule-message loading-message" role="status"><LoadingSpinner /> Cargando horario…</p>
                           ) : employee && schedule ? (
                             renderAgenda(employee)
                           ) : (
@@ -1679,7 +1916,7 @@ export default function Home() {
                         <tbody>
                           {scheduleLoading && (
                             <tr>
-                              <td className="empty-row" colSpan={days.length + 1}>Cargando horarios desde Supabase…</td>
+                              <td className="empty-row" colSpan={days.length + 1}><span className="loading-message"><LoadingSpinner /> Cargando horarios desde Supabase…</span></td>
                             </tr>
                           )}
                           {!scheduleLoading &&
@@ -1695,7 +1932,7 @@ export default function Home() {
                                 </td>
                                 {visibleDays.map((day) => {
                                   const shift = person.shifts[day.key];
-                                  const label = !shift ? "Sin turno" : shift.isDayOff ? shift.dayLabel ?? "Descanso" : formatShiftTime(shift);
+                                  const label = getShiftLabel(shift);
                                   return (
                                     <td key={`${person.id}-${day.key}`}>
                                       <span className={`shift-pill ${shift?.isDayOff ? "day-off" : ""}`}>{label}</span>
@@ -1771,7 +2008,7 @@ export default function Home() {
               </span>
             </button>
             <a className="brand mobile-brand" href="#" aria-label="Turno, inicio" onClick={(event) => { event.preventDefault(); setActiveSection("schedules"); }}>
-              <span className="brand-mark">T</span>
+              <BrandMark />
               <span className="brand-copy">
                 <strong>turno</strong>
                 <small>{ROLE_LABELS[effectiveRole].toUpperCase()}</small>
@@ -1889,7 +2126,7 @@ export default function Home() {
                       </div>
                       {linkedEmployee ? (
                         scheduleLoading ? (
-                          <p className="no-schedule-message">Cargando horario…</p>
+                          <p className="no-schedule-message loading-message" role="status"><LoadingSpinner /> Cargando horario…</p>
                         ) : employee && schedule ? (
                           renderAgenda(employee)
                         ) : (
@@ -1995,8 +2232,8 @@ export default function Home() {
                 Cancelar
               </button>
               {!uploadPreview ? (
-                <button type="button" className="primary-button" disabled={!selectedPdf || uploading} onClick={() => void handlePreviewSchedule()}>
-                  {uploading ? "Analizando…" : "Analizar PDF"}
+                <button type="button" className="primary-button" disabled={!selectedPdf || uploading || !isOnline} onClick={() => void handlePreviewSchedule()}>
+                  {uploading ? <><LoadingSpinner light /> Analizando…</> : "Analizar PDF"}
                 </button>
               ) : (
                 <>
@@ -2011,8 +2248,8 @@ export default function Home() {
                   >
                     Cambiar PDF
                   </button>
-                  <button type="button" className="primary-button" disabled={uploading} onClick={() => void handlePublishSchedule()}>
-                    {uploading ? "Publicando…" : uploadPreview.alreadyPublished ? "Reemplazar semana" : "Publicar horario"}
+                  <button type="button" className="primary-button" disabled={uploading || !isOnline} onClick={() => void handlePublishSchedule()}>
+                    {uploading ? <><LoadingSpinner light /> Publicando…</> : uploadPreview.alreadyPublished ? "Reemplazar semana" : "Publicar horario"}
                   </button>
                 </>
               )}

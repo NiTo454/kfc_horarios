@@ -2,6 +2,7 @@
 
 import { type FormEvent, useEffect, useMemo, useState } from "react";
 import Image from "next/image";
+import { LoadingSpinner } from "@/components/LoadingSpinner";
 
 export type CouponRecord = {
   id: string;
@@ -105,7 +106,7 @@ export function CouponsPanel({
   if (loading) {
     return (
       <section className="coupons-state-card" role="status">
-        <span className="coupon-state-icon">...</span>
+        <span className="coupon-state-icon"><LoadingSpinner /></span>
         <h2>Cargando tus cupones</h2>
         <p>Estamos consultando los beneficios asignados a tu cuenta.</p>
       </section>
@@ -205,15 +206,7 @@ export function CouponsPanel({
                 onClick={() => setSelectedId(coupon.id)}
               >
                 {coupon.imageUrl ? (
-                  <button
-                    type="button"
-                    className="coupon-list-image-button"
-                    aria-label={`Ampliar imagen del cupón ${coupon.title}`}
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      setPreviewImage({ url: coupon.imageUrl!, title: coupon.title });
-                    }}
-                  >
+                  <span className="coupon-list-image-frame">
                     <Image
                       className="coupon-list-image"
                       loader={({ src }) => src}
@@ -223,7 +216,7 @@ export function CouponsPanel({
                       height={46}
                       unoptimized
                     />
-                  </button>
+                  </span>
                 ) : (
                   <span className="coupon-list-image coupon-list-image-placeholder">%</span>
                 )}
@@ -483,7 +476,7 @@ function CouponForm({
       <div className="coupon-form-actions">
         <button type="button" className="cancel-button" onClick={onCancel} disabled={busy}>Cancelar</button>
         <button type="submit" className="primary-button" disabled={busy}>
-          {busy ? "Guardando…" : coupon ? "Guardar cambios" : "Crear cupón"}
+          {busy ? <><LoadingSpinner light /> Guardando…</> : coupon ? "Guardar cambios" : "Crear cupón"}
         </button>
       </div>
     </form>
