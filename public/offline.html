@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#c8102e">
+    <title>Sin conexión | Turno</title>
+    <style>
+      * { box-sizing: border-box; }
+      body { min-height: 100vh; margin: 0; padding: 24px; display: grid; place-items: center; background: #f7f9f7; color: #202b25; font: 16px/1.6 Arial, sans-serif; }
+      main { width: min(100%, 440px); padding: 32px; border: 1px solid #e9ede9; border-radius: 20px; background: #fff; text-align: center; box-shadow: 0 12px 40px rgb(31 45 36 / 8%); }
+      img { width: 64px; height: 64px; }
+      h1 { margin: 18px 0 8px; font-size: 25px; }
+      p { margin: 0; color: #68736c; }
+      button { min-height: 48px; margin-top: 24px; padding: 0 20px; border: 0; border-radius: 10px; background: #c8102e; color: #fff; font: inherit; font-weight: 700; cursor: pointer; }
+      button:focus-visible { outline: 3px solid #202b25; outline-offset: 3px; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <img src="/icons/kfc-chicken-192.png" alt="">
+      <h1>No hay conexión a internet</h1>
+      <p>Vuelve a conectarte para actualizar tus horarios. Si ya consultaste esta semana en este dispositivo, abre Turno de nuevo para verla sin conexión.</p>
+      <button type="button" onclick="location.reload()">Intentar de nuevo</button>
+    </main>
+  </body>
+</html>
